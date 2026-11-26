@@ -13,7 +13,7 @@ class decoder:
     Data type must be of type *numpy.ndarray*.
     """
     # region INIT
-    def __init__(self, rs:bool, graphical:bool=False, params:dict=default_settings):
+    def __init__(self, rs:bool, verbose:bool=True, graphical:bool=False, params:dict=default_settings):
         """
         Initializes a decoder. Creates bit models for each channel, preamble models, initializes variables and buffers according to the specified settings.
         Args:
@@ -31,6 +31,7 @@ class decoder:
         self._set_parameters(params)
  
         self.rs_enabled = rs
+        self.verbose = verbose
         self.graphical = graphical
         
         self.N = int(self.fs * self.T)
@@ -46,8 +47,11 @@ class decoder:
         self.state = "standby"
         self.busy = False
         self.dyn_dec_init = False
-        self.end_data_found = False
         self.decoded_msg = None
+        self.start_preamble_found = False
+        self.end_preamble_found = False
+        self.pre_check_count = 0
+        self.pre_trig = False
         # endregion PARAMETERS
 
         # region BITS AND FILTERS
@@ -55,15 +59,15 @@ class decoder:
         channel_arrangement_data = range(self.bits.shape[1])
         for m in channel_arrangement_data:
             f_s_m = self.f2 + (self.f3 - self.f2) * m / self.bits.shape[1]  # Start frequency
-            f_e_m = f_s_m + (self.f3 - self.f2) / self.bits.shape[1]   # End frequency
+            f_e_m = f_s_m + (self.f3 - self.f2) / self.bits.shape[1]        # End frequency
 
-            self.bits[0, m] = linear_chirp(                  # Down chirp generation for each channel
+            self.bits[0, m] = linear_chirp(             # Down chirp generation for each channel
                 t=self.t, 
                 f0=f_e_m, 
                 f1=f_s_m, 
                 T=self.T) * self.win
             
-            self.bits[1, m] = linear_chirp(                  # Up chirp generation for each channel
+            self.bits[1, m] = linear_chirp(             # Up chirp generation for each channel
                 t=self.t,
                 f0=f_s_m,
                 f1=f_e_m,
@@ -97,7 +101,7 @@ class decoder:
             fs=self.fs
             ).astype(np.float32)
 
-        f0_f = (self.f1 + self.f0) / 2               
+        f0_f = (self.f1 + self.f0) / 2                  # Low-pass shift -> band-pass
         t_f = np.arange(len(h_lp_pre)) / self.fs
         self.h_bp_pre = h_lp_pre * np.exp(2j * np.pi * f0_f * t_f)
 
@@ -142,6 +146,7 @@ class decoder:
             self.rolling_buffer_pre = collections.deque()
             self.data_buffer_trimmed_start_idx = None
             self.data_buffer_trimmed_end_idx = None
+            self.signal = collections.deque()
 
             # TODO: Rearrange this section so the data are directly used within the dictionary
             self.graphical_data = {
@@ -240,7 +245,8 @@ class decoder:
                         rand = True
                 if rand:
                     byte_array.append(np.random.choice([0, 1]))
-                    print("rand")
+                    if self.verbose:
+                        print("rand")
             bits_str = ''.join(str(b) for b in byte_array[::-1])
             byte = int(bytes(bits_str, 'ascii'), 2)
             decoded.append(byte)
@@ -280,10 +286,12 @@ class decoder:
             **message** : *bytes*
                 The decoded message as byte array.
         """
+
         if len(data) > self.blocksize:
             if not self.busy:
                 return self._static_decode(data)
             print("Decoder is busy...")
+
         else:
             return self._dynamic_decode(data)
 
@@ -295,33 +303,42 @@ class decoder:
             **data** : *numpy.ndarray*
                 The audio data. Must be a 1-D numpy array.
         """
+        
         # TODO: make a way to return multiple messages if the audio contains multiple payloads
         msg = None
         msg_len = None
         self.decoded_msg = None
         
-        pre_buffer_len = int(np.ceil(max(self.N_pre_start, self.N_pre_end) / self.blocksize)) # added ceil
+        #pre_buffer_len = int(np.ceil(max(self.N_pre_start, self.N_pre_end) / self.blocksize)) # added ceil
         self.raw_data_queue.clear()
 
-        self.pre_buffer = collections.deque(maxlen=self.blocksize * pre_buffer_len)
-        self.pre_buffer.extend(np.zeros(self.blocksize * pre_buffer_len, dtype=np.complex64))
+        self.pre_buffer = collections.deque(maxlen=self.blocksize * self.pre_buffer_len)
+        self.pre_buffer.extend(np.zeros(self.blocksize * self.pre_buffer_len, dtype=np.complex64))
         pre_start_idx = 0
         pre_end_idx = 0
 
         s_range = 0
         e_range = self.blocksize
 
-        end_data_found = False
+        start_preamble_found = False
+        end_preamble_found = False
 
         # Add padding so every blocks are blocksize lenght and prevent issues when finding the index of the end of the data buffer.
         pad = (-len(data)) % self.blocksize
         if pad:
             data = np.concatenate([data, np.zeros(pad, dtype=data.dtype)])
-        
+
+        pre_check_count = 0
+        pre_trig = False
         while e_range < len(data):
+            
             e_range = s_range + self.blocksize
             buf = data[s_range:e_range]
             self.pre_buffer.extend(signal.fftconvolve(in1=buf, in2=self.h_bp_pre, mode="same"))
+
+            if self.graphical:
+                self.signal.extend(data[s_range:e_range])
+            
             # region _STANDBY
             if self.state == "standby":
                 raw_corr_start_pre = signal.correlate(in1=self.pre_buffer, in2=self.start_pre_signal, method='fft', mode='same').astype(np.complex64)
@@ -329,27 +346,49 @@ class decoder:
                 norm_corr_start_pre = np.abs(raw_corr_start_pre) / (norm_local + 1e-12)
 
                 max_corr_start_pre = np.max(np.abs(norm_corr_start_pre))
-                if max_corr_start_pre > self.start_pre_threshold:
-                    self.pre_buffer.clear()
-                    for i in range(0, len(norm_corr_start_pre), self.blocksize):
-                        if max_corr_start_pre in norm_corr_start_pre[i:i+self.blocksize]:
-                            if self.graphical:
-                                self.rolling_buffer_pre.extend(norm_corr_start_pre[i:i+self.blocksize])
-                            pre_start_idx = np.argmax(norm_corr_start_pre[i:i+self.blocksize])
+                
+                if pre_trig:
+                    self.raw_data_queue.append(buf)
                     if self.graphical:
-                        for n in range(self.bits.shape[1]):
-                            self.rolling_buffer0[n].extend(np.zeros(self.blocksize))
-                            self.rolling_buffer1[n].extend(np.zeros(self.blocksize))
                         division_idx = np.zeros(self.blocksize)
                         division_idx[0] = 1
-                        self.rolling_buffer_divisions.extend(np.zeros(self.blocksize))
                         self.rolling_buffer_divisions.extend(division_idx)
-                    self.state="acq"
+
+                if max_corr_start_pre >= self.start_pre_threshold or pre_trig:
+                    if not pre_trig and self.graphical:
+                        self.rolling_buffer_divisions.extend(np.zeros(self.blocksize))
+                    pre_trig = True
+                    if pre_check_count * self.blocksize >= self.N_pre_start // 2:
+                        p = np.argmax(norm_corr_start_pre)                              # trigger point
+                        if self.graphical:
+                            p_block = (p // self.blocksize) * self.blocksize
+                            self.rolling_buffer_pre.extend(norm_corr_start_pre[p_block:])
+                        pre_start_idx = p - len(self.pre_buffer) + len(self.raw_data_queue) * self.blocksize # peak index RELATIVE to data buffer. we add pre//2 + pre delay to get start index of 
+                        if self.verbose:
+                            print(f"Start correlation peak : {max_corr_start_pre}")
+                        if self.graphical:
+                            for n in range(self.bits.shape[1]):
+                                self.rolling_buffer0[n].extend(np.zeros(self.blocksize))
+                                self.rolling_buffer1[n].extend(np.zeros(self.blocksize))
+                            division_idx = np.zeros(self.blocksize)
+                            division_idx[0] = 1
+                            self.rolling_buffer_divisions.extend(np.zeros(self.blocksize))
+                            self.rolling_buffer_divisions.extend(division_idx)
+                        self.state="acq"
+                        self.pre_buffer.clear()
+                        pre_trig = False
+                        start_preamble_found = True
+                        pre_check_count = 0
+                        s_range = e_range
+                        continue
+                    pre_check_count += 1
             # endregion _STANDBY
             
             # region _ACQ
             elif self.state == "acq":
-                self.raw_data_queue.append(buf)
+
+                if not pre_trig:
+                    self.raw_data_queue.append(buf)
 
                 raw_corr_end_pre = signal.correlate(in1=self.pre_buffer, in2=self.end_pre_signal, method='fft', mode='same').astype(np.complex64)
                 norm_local = np.sqrt(np.sum(np.abs(self.pre_buffer) ** 2)) * np.sqrt(np.sum(np.abs(self.end_pre_signal) ** 2))
@@ -362,26 +401,33 @@ class decoder:
                     self.rolling_buffer_pre.extend(norm_corr_end_pre[-self.blocksize:])
 
                 # The minimum lenght before starting to check for the end preamble, prevents early detections caused by start preamble
-                data_start = pre_start_idx + self.N_pre_start // 2 + self.N_start_pre_delay_lenght - self.blocksize
-                dropped = len(self.raw_data_queue) * self.blocksize - len(self.pre_buffer)    # échantillons déjà éjectés du deque
-                S0 = max(0, max(0, data_start) + self.N + self.N_end_pre_delay_lenght + self.N_pre_end // 2 - dropped)
-                if S0 >= len(norm_corr_end_pre):       # pas assez de signal reçu
+                data_start = pre_start_idx + self.N_pre_start // 2 + self.N_start_pre_delay_lenght              # start index of data 
+                dropped = (len(self.raw_data_queue) + pre_check_count) * self.blocksize - len(self.pre_buffer)  # data already being processed
+                S0 = max(0, data_start + self.N + self.N_end_pre_delay_lenght + self.N_pre_end // 2 - dropped)
+                if S0 >= len(norm_corr_end_pre):
                     s_range = e_range
                     continue
-                peak = np.argmax(norm_corr_end_pre[S0:]) + S0
-                pre_end_idx = len(self.pre_buffer) - peak
 
-                max_corr_end_pre = np.max(np.abs(norm_corr_end_pre[S0:]))
+                p = np.argmax(norm_corr_end_pre[S0:]) + S0                          # trigger point
+                max_corr_end_pre = np.max(np.abs(norm_corr_end_pre[S0:]))           # max correlation from the minimal starting position in the buffer
 
                 # If correlation reaches threshold + check pass N_pre_end/2 to get the real max correlation peak
-                if max_corr_end_pre > self.end_pre_threshold and len(self.pre_buffer) - peak > self.N_pre_end // 2:
-                    end_data_found = True
-                    self.state = "decode"
+                if max_corr_end_pre >= self.end_pre_threshold or pre_trig:
+                    pre_trig = True
+                    if pre_check_count * self.blocksize >= self.N_pre_end // 2 or s_range + pre_check_count * self.blocksize >= e_range or e_range >= len(data):
+                        if self.verbose:
+                            print(f"End correlation peak : {max_corr_end_pre}")
+                        end_preamble_found = True
+                        pre_end_idx = len(self.pre_buffer) - p - pre_check_count * self.blocksize
+                        self.state = "decode"
+                    pre_check_count += 1
             s_range = e_range
         # endregion _ACQ
 
         # region _DECODE
-        if not end_data_found:
+        if not start_preamble_found:
+            raise(IndexError("Start preamble not detected"))
+        if not end_preamble_found:
             raise(IndexError("End preamble not detected"))
 
         band_buffer = np.zeros((self.bits.shape[1], len(self.raw_data_queue), self.blocksize), dtype=np.complex64)
@@ -403,6 +449,7 @@ class decoder:
                 corr_data[m][n] = np.abs(raw_corr) / (norm_local + 1e-12)
 
         corr_data = np.sign(corr_data) * np.abs(corr_data) ** self.correlation_power_factor
+        
         for n in range(self.bits.shape[1]):
             max_corr_bit_0 = np.max(np.abs(corr_data[0][n]))
             max_corr_bit_1 = np.max(np.abs(corr_data[1][n]))
@@ -422,8 +469,7 @@ class decoder:
                         self.rolling_buffer1[n].extend(corr_data[m][n])
 
         try:
-            
-            data_buffer_trimmed_start_idx = pre_start_idx + int(self.N_pre_start / 2) + self.N_start_pre_delay_lenght - self.blocksize
+            data_buffer_trimmed_start_idx = pre_start_idx + int(self.N_pre_start / 2) + self.N_start_pre_delay_lenght
             data_buffer_trimmed_end_idx = corr_data.shape[2] - pre_end_idx - int(self.N_pre_end / 2) - self.N_end_pre_delay_lenght
 
             # Safety to get a lenght of N for the last byte
@@ -435,8 +481,10 @@ class decoder:
             if msg:
                 print(f"Received ({msg_len} B): {msg}\n")
                 sys.stdout.flush()
+
         except Exception as e:
-            print(f"Correlation data conversion error: {e}\n")
+            if self.verbose:
+                print(f"Correlation data conversion error: {e}\n")
 
         self.raw_data_queue.clear()
         self.state = "standby"
@@ -446,11 +494,11 @@ class decoder:
         if self.graphical:
             buffer_bit_range = []
             buffer_bit_separation = []
-            for i in range(data_buffer_trimmed_start_idx, data_buffer_trimmed_end_idx, self.N):
-                buffer_bit_separation.append(i + np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0])
-            for i in range(data_buffer_trimmed_start_idx, data_buffer_trimmed_end_idx - self.N, self.N):
-                buffer_bit_range.append(i + np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0] + int(self.N * self.min_range))
-                buffer_bit_range.append(i + np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0] + int(self.N * self.max_range))
+            for p in range(data_buffer_trimmed_start_idx, data_buffer_trimmed_end_idx, self.N):
+                buffer_bit_separation.append(p + np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0])
+            for p in range(data_buffer_trimmed_start_idx, data_buffer_trimmed_end_idx - self.N, self.N):
+                buffer_bit_range.append(p + np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0] + int(self.N * self.min_range))
+                buffer_bit_range.append(p + np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0] + int(self.N * self.max_range))
             self.graphical_data["rolling_buffer0"] = np.array(self.rolling_buffer0, dtype=np.float32, copy=True)
             self.graphical_data["rolling_buffer1"] = np.array(self.rolling_buffer1, dtype=np.float32, copy=True)
             self.graphical_data["rolling_buffer_pre"] = np.array(self.rolling_buffer_pre, dtype=np.float32, copy=True)
@@ -461,6 +509,7 @@ class decoder:
             self.graphical_data["data_buffer_trimmed_end_idx"] = np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0] + data_buffer_trimmed_end_idx
             self.graphical_data["data_buffer_bit_range"] = buffer_bit_range
             self.graphical_data["data_buffer_bit_separation"] = buffer_bit_separation
+            self.graphical_data["raw_signal"] = np.array(self.signal, dtype=np.float32, copy=True)
 
             for n in range(self.bits.shape[1]):
                 self.rolling_buffer0[n].clear()
@@ -468,6 +517,7 @@ class decoder:
 
             self.rolling_buffer_pre.clear()
             self.rolling_buffer_divisions.clear()
+            self.signal.clear()
         # endregion _GRAPHICAL
 
         self.pre_buffer.clear()
@@ -478,7 +528,8 @@ class decoder:
             try:
                 self.decoded_msg, _ = rs_dec.decode(msg)
             except Exception as e:
-                print(f"Error: {e}")
+                if self.verbose:
+                    print(f"Error: {e}")
         else: 
             self.decoded_msg = msg
 
@@ -493,6 +544,7 @@ class decoder:
             **data** : *numpy.ndarray*
                 The audio data. Must be a 1-D numpy array of size `blocksize`.
         """
+        
         if not self.dyn_dec_init:
             msg = None
             msg_len = None
@@ -502,15 +554,22 @@ class decoder:
             self.pre_buffer.extend(np.zeros(self.blocksize * self.pre_buffer_len, dtype=np.complex64))
             self.pre_start_idx = 0
             self.pre_end_idx = 0
+            self.pre_check_count = 0
 
-            self.end_data_found = False
             self.busy = True
+            self.pre_trig = False
             self.dyn_dec_init = True
             self.decoded_msg = None
+            self.start_preamble_found = False
+            self.end_preamble_found = False
 
             if self.graphical:
                 self.rolling_buffer_pre = collections.deque()
                 self.rolling_buffer_divisions = collections.deque()
+                self.signal = collections.deque()
+
+        if self.graphical:
+            self.signal.extend(data)
 
         # Normally, blocks are equal lenght, the padding adds extra safety
         pad = (-len(data)) % self.blocksize
@@ -526,30 +585,46 @@ class decoder:
             norm_local = np.sqrt(np.sum(np.abs(self.pre_buffer) ** 2)) * np.sqrt(np.sum(np.abs(self.start_pre_signal) ** 2))      # normalized cross-correlation
             norm_corr_start_pre = np.abs(raw_corr_start_pre) / (norm_local + 1e-12)
 
-            # TODO : Add condition to get the highest correlation peak
             max_corr_start_pre = np.max(np.abs(norm_corr_start_pre))
-            if max_corr_start_pre > self.start_pre_threshold:
-                self.pre_buffer.clear()
-                for i in range(0, len(norm_corr_start_pre), self.blocksize):
-                    if max_corr_start_pre in norm_corr_start_pre[i:i+self.blocksize]:
-                        if self.graphical:
-                            self.rolling_buffer_pre.extend(norm_corr_start_pre[i:i+self.blocksize])
-                        self.pre_start_idx = np.argmax(norm_corr_start_pre[i:i+self.blocksize])
-                if self.graphical:
-                    for n in range(self.bits.shape[1]):
-                        self.rolling_buffer0[n].extend(np.zeros(self.blocksize))
-                        self.rolling_buffer1[n].extend(np.zeros(self.blocksize))
-                    division_idx = np.zeros(self.blocksize)
-                    division_idx[0] = 1
+
+            if self.pre_trig:
+                self.raw_data_queue.append(buf)
+
+            if max_corr_start_pre > self.start_pre_threshold or self.pre_trig:
+                if not self.pre_trig and self.graphical:
                     self.rolling_buffer_divisions.extend(np.zeros(self.blocksize))
-                    self.rolling_buffer_divisions.extend(division_idx)
-                self.state="acq"
+                self.pre_trig = True
+                if self.pre_check_count * self.blocksize >= self.N_pre_start // 2:
+                    p = np.argmax(norm_corr_start_pre)                              # trigger point
+                    if self.graphical:
+                        self.rolling_buffer_pre.extend(norm_corr_start_pre)
+                    self.pre_start_idx = p - len(self.pre_buffer) + len(self.raw_data_queue) * self.blocksize # peak index RELATIVE to data buffer. we add pre//2 + pre delay to get start index of 
+                    if self.verbose:
+                        print(f"Start correlation peak : {max_corr_start_pre}")
+                    if self.graphical:
+                        for n in range(self.bits.shape[1]):
+                            self.rolling_buffer0[n].extend(np.zeros(self.blocksize * 2))
+                            self.rolling_buffer1[n].extend(np.zeros(self.blocksize * 2))
+                        division_idx = np.zeros(self.blocksize)
+                        division_idx[0] = 1
+                        self.rolling_buffer_divisions.extend(np.zeros(self.blocksize))
+                        for i in range(self.pre_check_count):
+                            self.rolling_buffer_divisions.extend(division_idx)                        
+                    self.state="acq"
+                    self.pre_buffer.clear()
+                    self.pre_trig = False
+                    self.start_preamble_found = True
+                    self.pre_check_count = 0
+                    return
+                self.pre_check_count += 1
         # endregion _STANDBY
 
         # region _ACQ
         # TODO : Add a timeout if data transmission is interrupted or end preamble is not detected
         elif self.state == "acq":
-            self.raw_data_queue.append(buf)
+            
+            if not self.pre_trig:
+                self.raw_data_queue.append(buf)
 
             raw_corr_end_pre = signal.correlate(in1=self.pre_buffer, in2=self.end_pre_signal, method='fft', mode='same').astype(np.complex64)
             norm_local = np.sqrt(np.sum(np.abs(self.pre_buffer) ** 2)) * np.sqrt(np.sum(np.abs(self.end_pre_signal) ** 2))
@@ -561,26 +636,38 @@ class decoder:
                 self.rolling_buffer_divisions.extend(division_idx)
                 self.rolling_buffer_pre.extend(norm_corr_end_pre[-self.blocksize:])
 
-            data_start = self.pre_start_idx + self.N_pre_start // 2 + self.N_start_pre_delay_lenght - self.blocksize
-            dropped = len(self.raw_data_queue) * self.blocksize - len(self.pre_buffer)    # échantillons déjà éjectés du deque
-            S0 = max(0, max(0, data_start) + self.N + self.N_end_pre_delay_lenght + self.N_pre_end // 2 - dropped)
+            data_start = self.pre_start_idx + self.N_pre_start // 2 + self.N_start_pre_delay_lenght
+            dropped = (len(self.raw_data_queue) + self.pre_check_count) * self.blocksize - len(self.pre_buffer)  # data already being processed
+            S0 = max(0, data_start + self.N + self.N_end_pre_delay_lenght + self.N_pre_end // 2 - dropped)
             if S0 < len(norm_corr_end_pre):
-                peak = np.argmax(norm_corr_end_pre[S0:]) + S0
-                max_corr_end_pre = norm_corr_end_pre[peak]
-                self.pre_end_idx = len(self.pre_buffer) - peak
-
+                p = np.argmax(norm_corr_end_pre[S0:]) + S0                          # trigger point
+                max_corr_end_pre = np.max(np.abs(norm_corr_end_pre[S0:]))           # max correlation from the minimal starting position in the buffer
+                
                 # If correlation reaches threshold + check pass N_pre_end/2 to get the real max correlation peak
-                if max_corr_end_pre > self.end_pre_threshold and len(self.pre_buffer) - peak > self.N_pre_end // 2:
-                    self.end_data_found = True
-                    self.state = "decode"
+                if max_corr_end_pre >= self.end_pre_threshold or self.pre_trig:
+                    self.pre_trig = True
+                    if self.pre_check_count * self.blocksize >= self.N_pre_end // 2:
+                        if self.verbose:
+                            print(f"End correlation peak : {max_corr_end_pre}")
+                        self.end_preamble_found = True
+                        self.pre_end_idx = len(self.pre_buffer) - p - self.pre_check_count * self.blocksize
+                        self.state = "decode"
+                        self.pre_check_count = 0
+                        return
+                    self.pre_check_count += 1
         # endregion _ACQ
 
         # region _DECODE
         if self.state == "decode":
+            if not self.start_preamble_found:
+                raise(IndexError("Start preamble not detected"))
+            if not self.end_preamble_found:
+                raise(IndexError("End preamble not detected"))
+
             band_buffer = np.zeros((self.bits.shape[1], len(self.raw_data_queue), self.blocksize), dtype=np.complex64)
             block_idx = 0
 
-            # TODO : Try filtering with whole channel instead of individual blocks 
+            # TODO : Try filtering with whole channel instead of individual blocks to avoid discontinuities
             for block in self.raw_data_queue:
                 for n in range(self.bits.shape[1]):
                     conv = signal.fftconvolve(in1=block, in2=self.h_bp[n], mode='same')
@@ -617,7 +704,7 @@ class decoder:
                             self.rolling_buffer1[n].extend(corr_data[m][n])
 
             try:
-                self.data_buffer_trimmed_start_idx = self.pre_start_idx + int(self.N_pre_start / 2) + self.N_start_pre_delay_lenght - self.blocksize
+                self.data_buffer_trimmed_start_idx = self.pre_start_idx + int(self.N_pre_start / 2) + self.N_start_pre_delay_lenght
                 self.data_buffer_trimmed_end_idx = corr_data.shape[2] - self.pre_end_idx - int(self.N_pre_end / 2) - self.N_end_pre_delay_lenght
 
                 # Safety to get a lenght of N for the last byte
@@ -628,7 +715,8 @@ class decoder:
 
                 print(f"Received ({msg_len} B): {msg}\n") and sys.stdout.flush() if msg != "" else ""
             except Exception as e:
-                print(f"Correlation data conversion error: {e}\n")
+                if self.verbose:
+                    print(f"Correlation data conversion error: {e}\n")
 
             self.raw_data_queue.clear()
             self.state = "standby"
@@ -653,6 +741,7 @@ class decoder:
                 self.graphical_data["data_buffer_trimmed_end_idx"] = np.argwhere(np.array(self.rolling_buffer_divisions)==1)[0] + self.data_buffer_trimmed_end_idx
                 self.graphical_data["data_buffer_bit_range"] = buffer_bit_range
                 self.graphical_data["data_buffer_bit_separation"] = buffer_bit_separation
+                self.graphical_data["raw_signal"] = np.array(self.signal, dtype=np.float32, copy=True)
 
                 for n in range(self.bits.shape[1]):
                     self.rolling_buffer0[n].clear()
@@ -660,6 +749,7 @@ class decoder:
 
                 self.rolling_buffer_pre.clear()
                 self.rolling_buffer_divisions.clear()
+                self.signal.clear()
             # endregion _GRAPHICAL
 
             self.pre_buffer.clear()
@@ -670,7 +760,8 @@ class decoder:
                 try:
                     self.decoded_msg, _ = rs_dec.decode(msg)
                 except Exception as e:
-                    print(f"Error: {e}")
+                    if self.verbose:
+                        print(f"Error: {e}")
             else:
                 self.decoded_msg = msg
 
@@ -700,35 +791,67 @@ class decoder:
         - **pink** : start and end *range* of each bit in its delimitation;\n
         - **red** : time delimitation of `N` samples corresponding to the delimitation of a bit;\n
         """
-        if self.graphical:
-            fig, ax = plt.subplots(self.bits.shape[1] + 1, 1, sharex=True)
-            fig.tight_layout()
-            fig.subplots_adjust(bottom=0.1, hspace=0)
-            for a in ax[:self.bits.shape[1]-1]:
-                a.xaxis.set_visible(False)
-            rb_0 = self.graphical_data["rolling_buffer0"]                    # zeros correlation signals, the 8 first plots; color:blue
-            rb_1 = self.graphical_data["rolling_buffer1"]                    # ones correlation signals, the 8 first plots; color:orange
-            rb_p = self.graphical_data["rolling_buffer_pre"]                 # preamble correlation signal, the bottom plot: color:red
-            rb_d = self.graphical_data["rolling_buffer_divisions"]           # blocksize separation, only for trimmed data; color:light gray
-            db_s = self.graphical_data["data_buffer_start_idx"]              # start of **data buffer**; color:lime
-            db_e = self.graphical_data["data_buffer_end_idx"]                # end of **data buffer**; color:lime
-            db_s_t = self.graphical_data["data_buffer_trimmed_start_idx"]    # start index of the **trimmed data**, based on start preamble timing; color:fuchsia
-            db_e_t = self.graphical_data["data_buffer_trimmed_end_idx"]      # end index of the **trimmed data**, based on end preamble timing; color:fuchsia
-            db_br = self.graphical_data["data_buffer_bit_range"]             # start and end **range** of each bit in its delimitation; color:pink
-            db_bs = self.graphical_data["data_buffer_bit_separation"]        # time delimitation of N samples corresponding to the delimitation of a bit: color:red
-
-            for n in range(self.bits.shape[1]):
-                ax[n].vlines(x=np.where(np.array(rb_d) == 1), ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='whitesmoke')
-                ax[n].vlines(x=[db_s, db_e], ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='lime')
-                ax[n].plot(np.array(rb_0[n]))
-                ax[n].plot(np.array(rb_1[n]))
-                ax[n].vlines(x=db_br, ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='pink')
-                ax[n].vlines(x=db_bs, ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='red')
-                ax[n].vlines(x=[db_s_t, db_e_t], ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='fuchsia')
-            ax[n + 1].plot(np.array(rb_p), "C3")
-            plt.show()
-        else:
+        if not self.graphical:
             print(f"Note: Graphical mode = {self.graphical}.")
+            return
+
+        n_bits = 8
+        fig = plt.figure(figsize=(25, 15, "cm"))
+        outer = fig.add_gridspec(nrows=3, ncols=1, height_ratios=[n_bits, 1.5, 1.5], left=0.075, right=0.75) 
+        inner = outer[0].subgridspec(n_bits, 1, hspace=0)
+
+        ax_sig = fig.add_subplot(outer[2])
+        ax_sig.set_title("Raw signal", pad=0)
+        ax_sig.set_xlabel("Samples")
+        ax_sig.set_yticks([-1, 1])
+
+        axs = [fig.add_subplot(inner[i], sharex=ax_sig) for i in range(0, n_bits)]
+        for i, ax in enumerate(axs):
+            ax.tick_params(labelbottom=False)
+            ax.tick_params(labelleft=False)
+            ax.set_ylabel(f"$2^{i}$", rotation=0, labelpad=10, loc="center")
+            ax.yaxis.set_label_position("right")
+            
+        axs[0].set_title("Symbols cross-correlation per channel", pad=0)
+        axs[0].tick_params(labelleft=True)
+        axs[0].set_ylim(top=1)
+        axs[0].set_yticks([1])
+
+        axs[7].tick_params(labelleft=True)
+        axs[7].set_ylim(top=1)
+        axs[7].set_yticks([0])
+
+        ax_pre = fig.add_subplot(outer[1], sharex=ax_sig)
+        ax_pre.tick_params(labelbottom=False)
+        ax_pre.set_title("Preambule cross-correlation", pad=0)
+        
+        rb_0 = self.graphical_data["rolling_buffer0"]                    # zeros correlation signals, the 8 first plots; color:blue
+        rb_1 = self.graphical_data["rolling_buffer1"]                    # ones correlation signals, the 8 first plots; color:orange
+        rb_p = self.graphical_data["rolling_buffer_pre"]                 # preamble correlation signal, the bottom plot: color:red
+        rb_d = self.graphical_data["rolling_buffer_divisions"]           # blocksize separation, only for trimmed data; color:light gray
+        db_s = self.graphical_data["data_buffer_start_idx"]              # start of **data buffer**; color:lime
+        db_e = self.graphical_data["data_buffer_end_idx"]                # end of **data buffer**; color:lime
+        db_s_t = self.graphical_data["data_buffer_trimmed_start_idx"]    # start index of the **trimmed data**, based on start preamble timing; color:fuchsia
+        db_e_t = self.graphical_data["data_buffer_trimmed_end_idx"]      # end index of the **trimmed data**, based on end preamble timing; color:fuchsia
+        db_br = self.graphical_data["data_buffer_bit_range"]             # start and end **range** of each bit in its delimitation; color:pink
+        db_bs = self.graphical_data["data_buffer_bit_separation"]        # time delimitation of N samples corresponding to the delimitation of a bit: color:red
+        signal = self.graphical_data["raw_signal"]
+
+        for n in range(self.bits.shape[1]):
+            axs[n].vlines(x=np.where(np.array(rb_d) == 1), ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='whitesmoke', label="Buffer separator")
+            axs[n].vlines(x=[db_s, db_e], ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='lime', label="Recording start/end")
+            axs[n].plot(np.array(rb_0[n]), label="Zeros cross-correlation")
+            axs[n].plot(np.array(rb_1[n]), label="Ones cross-correlation")
+            axs[n].vlines(x=db_br, ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='pink', label="Bit range")
+            axs[n].vlines(x=db_bs, ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='red', label="Bit separator")
+            axs[n].vlines(x=[db_s_t, db_e_t], ymin=np.min([rb_0[n], rb_1[n]]), ymax=np.max([rb_0[n], rb_1[n]]), color='fuchsia', label="Data start/end")
+        #axs[0].legend(bbox_to_anchor=(1, 1), loc=2, shadow=True)
+        ax_pre.set_ylabel("                                                     Amplitude", labelpad=10)
+        ax_pre.plot(np.array(rb_p), "C3")
+        ax_sig.plot(np.array(signal))
+        ax_sig.set_xticks([self.blocksize * i for i in range(len(signal)//self.blocksize)])
+           
+        plt.show()
     # endregion SHOW
 
     # region SET_PARAMS
@@ -740,151 +863,176 @@ class decoder:
         if type(params["chirp_settings"]["freq_range"]["f2"]) in (float, int):
             self.f2 = params["chirp_settings"]["freq_range"]["f2"]
         else:
-            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"freq_range\"][\"f2\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"freq_range\"][\"f2\"])")
             self.f2 = self.default_settings["chirp_settings"]["freq_range"]["f2"]
 
         if type(params["chirp_settings"]["freq_range"]["f3"]) in (float, int):
             self.f3 = params["chirp_settings"]["freq_range"]["f3"]
         else:
-            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"freq_range\"][\"f3\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"freq_range\"][\"f3\"])")
             self.f3 = self.default_settings["chirp_settings"]["freq_range"]["f3"]
 
         if type(params["sample_rate"]) in (float, int):
             self.fs = params["sample_rate"]
         else:
-            print(f"Invalid type, using default parameter for [\"sample_rate\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"sample_rate\"])")
             self.fs = self.default_settings["sample_rate"]
 
         if type(params["chirp_settings"]["chirp_period"]) in (float, int):
             self.T = params["chirp_settings"]["chirp_period"]
         else:
-            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"chirp_period\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"chirp_period\"])")
             self.T = self.default_settings["chirp_settings"]["chirp_period"]
 
         if type(params["chirp_settings"]["type"]) == str:
             self.type = params["chirp_settings"]["type"]
         else:
-            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"type\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"type\"])")
             self.type = self.default_settings["chirp_settings"]["type"]
 
         #TODO : Add window type or remove
         if type(params["chirp_settings"]["window"]["beta"]) in (float, int):
             self.beta = params["chirp_settings"]["window"]["beta"]
         else:
-            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"window\"][\"beta\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"window\"][\"beta\"])")
             self.beta = self.default_settings["chirp_settings"]["window"]["beta"]
 
         if type(params["decoder"]["start_bit_range"]) in (float, int):
             self.min_range = params["decoder"]["start_bit_range"]
         else:
-            print(f"Invalid type, using default parameter for [\"decoder\"][\"start_bit_range\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"decoder\"][\"start_bit_range\"])")
             self.min_range = self.default_settings["decoder"]["start_bit_range"]
 
         if type(params["decoder"]["end_bit_range"]) in (float, int):
             self.max_range = params["decoder"]["end_bit_range"]
         else:
-            print(f"Invalid type, using default parameter for [\"decoder\"][\"end_bit_range\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"decoder\"][\"end_bit_range\"])")
             self.max_range = self.default_settings["decoder"]["end_bit_range"]
 
         if type(params["decoder"]["correlation_power_factor"]) in (float, int):
             self.correlation_power_factor = params["decoder"]["correlation_power_factor"]
         else:
-            print(f"Invalid type, using default parameter for [\"decoder\"][\"correlation_power_factor\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"decoder\"][\"correlation_power_factor\"])")
             self.correlation_power_factor = self.default_settings["decoder"]["correlation_power_factor"]
 
         if type(params["decoder"]["candidate_selection_mode"]) == str:
             self.candidate_selection_mode = params["decoder"]["candidate_selection_mode"]
         else:
-            print(f"Invalid type, using default parameter for [\"decoder\"][\"candidate_selection_mode\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"decoder\"][\"candidate_selection_mode\"])")
             self.candidate_selection_mode = self.default_settings["decoder"]["candidate_selection_mode"]
 
         if type(params["decoder"]["candidate_window"]) == bool:
             self.cand_win = params["decoder"]["candidate_window"]
         else:
-            print(f"Invalid type, using default parameter for [\"decoder\"][\"candidate_window\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"decoder\"][\"candidate_window\"])")
             self.cand_win = self.default_settings["decoder"]["candidate_window"]
 
         if type(params["decoder"]["candidate_window_beta"]) in (float, int):
             self.cand_beta_win = params["decoder"]["candidate_window_beta"]
         else:
-            print(f"Invalid type, using default parameter for [\"decoder\"][\"candidate_window_beta\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"decoder\"][\"candidate_window_beta\"])")
             self.cand_beta_win = self.default_settings["decoder"]["candidate_window_beta"]
 
         if type(params["filter_order"]) == int:
             self.N_fil = params["filter_order"]
         else:
-            print(f"Invalid type, using default parameter for [\"filter_order\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"filter_order\"])")
             self.N_fil = self.default_settings["filter_order"]
 
         if type(params["blocksize"]) == int:
             self.blocksize = params["blocksize"]
         else:
-            print(f"Invalid type, using default parameter for [\"blocksize\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"blocksize\"])")
             self.blocksize = self.default_settings["blocksize"]
 
         if type(params["preamble_settings"]["freq_range"]["f0"]) in (float, int):
             self.f0 = params["preamble_settings"]["freq_range"]["f0"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"freq_range\"][\"f0\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"freq_range\"][\"f0\"])")
             self.f0 = self.default_settings["preamble_settings"]["freq_range"]["f0"]
 
         if type(params["preamble_settings"]["freq_range"]["f1"]) in (float, int):
             self.f1 = params["preamble_settings"]["freq_range"]["f1"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"freq_range\"][\"f1\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"freq_range\"][\"f1\"])")
             self.f1 = self.default_settings["preamble_settings"]["freq_range"]["f1"]
 
         if type(params["preamble_settings"]["start"]["duration"]) in (float, int):
             self.start_pre_duration = params["preamble_settings"]["start"]["duration"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"duration\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"duration\"])")
             self.start_pre_duration = self.default_settings["preamble_settings"]["start"]["duration"]
 
         if type(params["preamble_settings"]["start"]["delay"]) in (float, int):
             self.start_pre_delay = params["preamble_settings"]["start"]["delay"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"delay\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"delay\"])")
             self.start_pre_delay = self.default_settings["preamble_settings"]["start"]["delay"]
 
         if type(params["preamble_settings"]["start"]["window"]["beta"]) in (float, int):
             self.start_pre_win_beta = params["preamble_settings"]["start"]["window"]["beta"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"window\"][\"beta\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"window\"][\"beta\"])")
             self.start_pre_win_beta = self.default_settings["preamble_settings"]["start"]["window"]["beta"]
 
         if type(params["preamble_settings"]["start"]["threshold"]) in (float, int):
             self.start_pre_threshold = params["preamble_settings"]["start"]["threshold"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"threshold\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"start\"][\"threshold\"])")
             self.start_pre_threshold = self.default_settings["preamble_settings"]["start"]["threshold"]
 
         if type(params["preamble_settings"]["end"]["duration"]) in (float, int):
             self.end_pre_duration = params["preamble_settings"]["end"]["duration"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"duration\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"duration\"])")
             self.end_pre_duration = self.default_settings["preamble_settings"]["end"]["duration"]
 
         if type(params["preamble_settings"]["end"]["delay"]) in (float, int):
             self.end_pre_delay = params["preamble_settings"]["end"]["delay"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"delay\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"delay\"])")
             self.end_pre_delay = self.default_settings["preamble_settings"]["end"]["delay"]
 
         if type(params["preamble_settings"]["end"]["window"]["beta"]) in (float, int):
             self.end_pre_win_beta = params["preamble_settings"]["end"]["window"]["beta"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"window\"][\"beta\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"window\"][\"beta\"])")
             self.end_pre_win_beta = self.default_settings["preamble_settings"]["end"]["window"]["beta"]
 
         if type(params["preamble_settings"]["end"]["threshold"]) in (float, int):
             self.end_pre_threshold = params["preamble_settings"]["end"]["threshold"]
         else:
-            print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"threshold\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"preamble_settings\"][\"end\"][\"threshold\"])")
             self.end_pre_threshold = self.default_settings["preamble_settings"]["end"]["threshold"]
 
         if type(params["ecc"]["rs_ratio"]) in (float, int):
             self.rs_ratio = params["ecc"]["rs_ratio"]
         else:
-            print(f"Invalid type, using default parameter for [\"ecc\"][\"rs_ratio\"])")
+            if self.verbose:
+                print(f"Invalid type, using default parameter for [\"ecc\"][\"rs_ratio\"])")
             self.rs_ratio = self.default_settings["ecc"]["rs_ratio"]
     # endregion SET_PARAMS
