@@ -524,7 +524,7 @@ class decoder:
 
         if self.rs_enabled:
             from unireedsolomon import RSCoder
-            rs_dec = RSCoder(msg_len, int(np.round(msg_len/self.rs_ratio)))
+            rs_dec = RSCoder(msg_len, int(np.floor(msg_len/self.rs_ratio)))
             try:
                 self.decoded_msg, _ = rs_dec.decode(msg)
             except Exception as e:
@@ -756,7 +756,7 @@ class decoder:
 
             if self.rs_enabled:
                 from unireedsolomon import RSCoder
-                rs_dec = RSCoder(msg_len, int(np.round(msg_len/self.rs_ratio)))
+                rs_dec = RSCoder(msg_len, int(np.floor(msg_len/self.rs_ratio)))
                 try:
                     self.decoded_msg, _ = rs_dec.decode(msg)
                 except Exception as e:

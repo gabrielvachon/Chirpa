@@ -45,6 +45,25 @@ class encoder():
         self.end_pre_lenght = self.N_end_pre + self.end_pre_delay_lenght
         self.end_pre_win = np.kaiser(self.N_end_pre, beta=self.end_pre_win_beta)
 
+        self.bit_range = 8
+        self.start_pre = np.zeros(self.N_start_pre)
+        self.end_pre = np.zeros(self.N_end_pre)
+
+        channel_arrangement_pre_start = range(self.bit_range)
+        for n in channel_arrangement_pre_start:
+            f_s_m = self.f0 + (self.f1 - self.f0) * n / self.bit_range
+            f_e_m = f_s_m + (self.f1 - self.f0) / self.bit_range
+            self.start_pre += linear_chirp(self.t_start_pre, f0=f_s_m, f1=f_e_m, T=self.start_pre_duration) * self.start_pre_win
+            self.start_pre += linear_chirp(self.t_start_pre, f0=f_e_m, f1=f_s_m, T=self.start_pre_duration) * self.start_pre_win
+        
+        self.channel_arrangement_pre_end = range(self.bit_range)
+        self.max_channel_pre_end = self.channel_arrangement_pre_end.stop + 1
+        for n in self.channel_arrangement_pre_end:
+            f_s_m = self.f0 + (self.f1 - self.f0) * n / (self.max_channel_pre_end - 1)
+            f_e_m = f_s_m + (self.f1 - self.f0) / (self.max_channel_pre_end - 1)
+            self.end_pre += linear_chirp(self.t_end_pre, f0=f_s_m, f1=f_e_m, T=self.end_pre_duration) * self.end_pre_win
+            self.end_pre += linear_chirp(self.t_end_pre, f0=f_e_m, f1=f_s_m, T=self.end_pre_duration) * self.end_pre_win
+
     # TODO : Make other types than str compatible with this function (if possible)
     def encode(self, data):
         """
@@ -56,41 +75,40 @@ class encoder():
             **audio_data** : *numpy.ndarray*
                 The encoded audio data buffer.
         """
-        bit_range = 8
         if self.rs_enabled: 
-            rs_enc = RSCoder(int(np.round(len(data) * self.rs_ratio)), len(data))
+            p = int(np.ceil(len(data) * self.rs_ratio))
+            k = len(data)
+            rs_enc = RSCoder(p, k)
             data = rs_enc.encode(data)
         audio_data = np.zeros(self.start_pre_lenght + len(data) * self.N + self.end_pre_lenght)
 
-        channel_arrangement_pre_start = range(bit_range)
-        for n in channel_arrangement_pre_start:
-            f_s_m = self.f0 + (self.f1 - self.f0) * n / bit_range
-            f_e_m = f_s_m + (self.f1 - self.f0) / bit_range
-            audio_data[:self.N_start_pre] += linear_chirp(self.t_start_pre, f0=f_s_m, f1=f_e_m, T=self.start_pre_duration) * self.start_pre_win
-            audio_data[:self.N_start_pre] += linear_chirp(self.t_start_pre, f0=f_e_m, f1=f_s_m, T=self.start_pre_duration) * self.start_pre_win
+        # Append start preamble to audio buffer
+        audio_data[:self.N_start_pre] = self.start_pre
 
-        channel_arrangement_data = range(bit_range)
+        # Generate audio data signal and append to audio buffer
+        channel_arrangement_data = range(self.bit_range)
         for m in range(len(data)):
             for n in channel_arrangement_data:
-                f_s_m = self.f2 + (self.f3 - self.f2) * n / bit_range
-                f_e_m = f_s_m + (self.f3 - self.f2) / bit_range
+                f_s_m = self.f2 + (self.f3 - self.f2) * n / self.bit_range
+                f_e_m = f_s_m + (self.f3 - self.f2) / self.bit_range
                 i = m * self.N
                 data_range_start = self.start_pre_lenght + i
                 data_range_end = self.start_pre_lenght + i + self.N
                 data_content = audio_data[data_range_start : data_range_end]
                 if (ord(data[m]) >> n) & 0b1:
-                    data_content += linear_chirp(t=self.t, f0=f_s_m, f1=f_e_m, T=self.T) * self.win
+                    if self.type == "exponential":
+                        data_content += exponential_chirp(t=self.t, f0=f_s_m, f1=f_e_m, T=self.T) * self.win
+                    else: 
+                        data_content += linear_chirp(t=self.t, f0=f_s_m, f1=f_e_m, T=self.T) * self.win
                 else:
-                    data_content += linear_chirp(t=self.t, f0=f_e_m, f1=f_s_m, T=self.T) * self.win
-                    
-        channel_arrangement_pre_end = range(bit_range)
-        max_channel_pre_end = channel_arrangement_pre_end.stop + 1
-        for n in channel_arrangement_pre_end:
-            f_s_m = self.f0 + (self.f1 - self.f0) * n / (max_channel_pre_end - 1)
-            f_e_m = f_s_m + (self.f1 - self.f0) / (max_channel_pre_end - 1)
-            end_start = self.start_pre_lenght + len(data) * self.N + self.end_pre_delay_lenght
-            audio_data[end_start:end_start + self.N_end_pre] += linear_chirp(self.t_end_pre, f0=f_s_m, f1=f_e_m, T=self.end_pre_duration) * self.end_pre_win
-            audio_data[end_start:end_start + self.N_end_pre] += linear_chirp(self.t_end_pre, f0=f_e_m, f1=f_s_m, T=self.end_pre_duration) * self.end_pre_win
+                    if self.type == "exponential":
+                        data_content += exponential_chirp(t=self.t, f0=f_e_m, f1=f_s_m, T=self.T) * self.win
+                    else:
+                        data_content += linear_chirp(t=self.t, f0=f_e_m, f1=f_s_m, T=self.T) * self.win
+
+        # Append end preamble to audio buffer
+        end_start = self.start_pre_lenght + len(data) * self.N + self.end_pre_delay_lenght
+        audio_data[end_start:end_start + self.N_end_pre] = self.end_pre
 
         rms = np.sqrt(np.mean(audio_data ** 2))
         target_rms = 1

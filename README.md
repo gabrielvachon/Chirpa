@@ -98,7 +98,7 @@ dec.show() # To display the correlation curves
 ```
 
 ### Import custom settings
-If you want to customize the encoder/decoder settings, you may arrange them in the following format.
+If you want to customize the encoder/decoder settings, you may arrange them in a dictionary in the following format.
 ```json
 {
     "sample_rate": 44.1e3,
@@ -152,7 +152,7 @@ If you want to customize the encoder/decoder settings, you may arrange them in t
         "end_bit_range": 0.9,
         "correlation_power_factor": 2,
         "candidate_selection_mode": "rms",
-        "candidate_window": True,
+        "candidate_window": true,
         "candidate_window_beta": 24
     },
     "ecc":{
@@ -162,6 +162,7 @@ If you want to customize the encoder/decoder settings, you may arrange them in t
 ```
 #### Setting description
 - `chirp_settings` : Settings for the data part audio signal
+    - `type` : Type of chirp for the data, linear or exponential are available
 - `preamble_settings` : Settings for start/end preamble of the protocol
     - `freq_range` : Frequency range for both start AND end preambles
         - `f0` : Start frequency
