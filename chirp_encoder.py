@@ -76,10 +76,12 @@ class encoder():
                 The encoded audio data buffer.
         """
         if self.rs_enabled: 
-            p = int(np.ceil(len(data) * self.rs_ratio))
             k = len(data)
+            p = int(k + np.ceil(k * self.rs_ratio))
+            p = p if p > k else k + 1
             rs_enc = RSCoder(p, k)
             data = rs_enc.encode(data)
+
         audio_data = np.zeros(self.start_pre_lenght + len(data) * self.N + self.end_pre_lenght)
 
         # Append start preamble to audio buffer
