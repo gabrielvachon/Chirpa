@@ -527,7 +527,6 @@ class decoder:
             p = msg_len
             k = p - int(np.ceil(p * self.rs_ratio)) if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
             rs_dec = RSCoder(p, k)
-            rs_dec = RSCoder(p, k)
             try:
                 self.decoded_msg, _ = rs_dec.decode(msg)
             except Exception as e:
