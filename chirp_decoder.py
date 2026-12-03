@@ -48,6 +48,7 @@ class decoder:
         self.busy = False
         self.dyn_dec_init = False
         self.decoded_msg = None
+        self.raw_decoded = None
         self.start_preamble_found = False
         self.end_preamble_found = False
         self.pre_check_count = 0
@@ -308,6 +309,7 @@ class decoder:
         msg = None
         msg_len = None
         self.decoded_msg = None
+        self.raw_decoded = None
         
         #pre_buffer_len = int(np.ceil(max(self.N_pre_start, self.N_pre_end) / self.blocksize)) # added ceil
         self.raw_data_queue.clear()
@@ -528,6 +530,7 @@ class decoder:
             k = p - 1 if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
             rs_dec = RSCoder(p, k)
             try:
+                self.raw_decoded = msg[:k]
                 self.decoded_msg, _ = rs_dec.decode(r=msg, return_string=False)
             except Exception as e:
                 if self.verbose:
@@ -762,6 +765,7 @@ class decoder:
                 k = p - 1 if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
                 rs_dec = RSCoder(p, k)
                 try:
+                    self.raw_decoded = msg[:k]
                     self.decoded_msg, _ = rs_dec.decode(r=msg, return_string=False)
                 except Exception as e:
                     if self.verbose:
@@ -780,6 +784,12 @@ class decoder:
     def __str__(self):
         pass
     # endregion STR
+
+    def get_raw_decoded(self):
+        """
+        Returns raw data without ECC applied.
+        """
+        return self.raw_decoded
 
     # region SHOW
     def show(self):
