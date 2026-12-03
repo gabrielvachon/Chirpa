@@ -525,10 +525,10 @@ class decoder:
         if self.rs_enabled:
             from unireedsolomon import RSCoder
             p = msg_len
-            k = p - int(np.ceil(p * self.rs_ratio)) if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
+            k = p - 1 if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
             rs_dec = RSCoder(p, k)
             try:
-                self.decoded_msg, _ = rs_dec.decode(msg)
+                self.decoded_msg, _ = rs_dec.decode(r=msg, return_string=False)
             except Exception as e:
                 if self.verbose:
                     print(f"Error: {e}")
@@ -759,10 +759,10 @@ class decoder:
             if self.rs_enabled:
                 from unireedsolomon import RSCoder
                 p = msg_len
-                k = p - int(np.ceil(p * self.rs_ratio)) if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
+                k = p - 1 if p * self.rs_ratio < 1 else int(round(p / (1 + self.rs_ratio), 5))
                 rs_dec = RSCoder(p, k)
                 try:
-                    self.decoded_msg, _ = rs_dec.decode(msg)
+                    self.decoded_msg, _ = rs_dec.decode(r=msg, return_string=False)
                 except Exception as e:
                     if self.verbose:
                         print(f"Error: {e}")
