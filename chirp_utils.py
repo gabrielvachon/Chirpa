@@ -79,7 +79,8 @@ default_settings = {
         {
             "type": "kaiser",
             "beta": 8
-        }
+        },
+        "clip": 0.0
     },
     "preamble_settings":
     {

@@ -28,6 +28,9 @@ class encoder():
 
         self.N = int(self.fs * self.T)
         self.t = np.arange(self.N) / self.fs
+        if self.clip > 0 and self.clip < 1:
+            self.t[:int(self.N * self.clip) // 2] = 0
+            self.t[-int(self.N * self.clip) // 2:] = 0
 
         self.win = np.kaiser(M=self.N, beta=self.beta)
 
@@ -100,7 +103,7 @@ class encoder():
                 if (ord(data[m]) >> n) & 0b1:
                     if self.type == "exponential":
                         data_content += exponential_chirp(t=self.t, f0=f_s_m, f1=f_e_m, T=self.T) * self.win
-                    else: 
+                    else:
                         data_content += linear_chirp(t=self.t, f0=f_s_m, f1=f_e_m, T=self.T) * self.win
                 else:
                     if self.type == "exponential":
@@ -113,7 +116,7 @@ class encoder():
         audio_data[end_start:end_start + self.N_end_pre] = self.end_pre
 
         rms = np.sqrt(np.mean(audio_data ** 2))
-        target_rms = 1
+        target_rms = 2
         audio_data = audio_data * (target_rms / rms)
         audio_data = np.clip(audio_data, -1, 1)
 
@@ -154,6 +157,12 @@ class encoder():
         else:
             print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"type\"])")
             self.type = self.default_settings["chirp_settings"]["type"]
+
+        if type(params["chirp_settings"]["clip"]) in (float, int):
+            self.clip = params["chirp_settings"]["clip"]
+        else:
+            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"clip\"])")
+            self.clip = self.default_settings["chirp_settings"]["clip"]
 
         #add window type or remove
         if type(params["chirp_settings"]["window"]["beta"]) in (float, int):

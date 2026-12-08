@@ -36,6 +36,10 @@ class decoder:
         
         self.N = int(self.fs * self.T)
         self.t = np.arange(self.N) / self.fs
+        self.t = np.arange(self.N) / self.fs
+        if self.clip > 0 and self.clip < 1:
+            self.t[:int(self.N * self.clip) // 2] = 0
+            self.t[-int(self.N * self.clip) // 2:] = 0
         self.win = np.kaiser(M=self.N, beta=self.beta)
 
         self.bits = np.zeros((2, 8, self.N), dtype=np.float32)
@@ -908,6 +912,12 @@ class decoder:
             if self.verbose:
                 print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"type\"])")
             self.type = self.default_settings["chirp_settings"]["type"]
+
+        if type(params["chirp_settings"]["clip"]) in (float, int):
+            self.clip = params["chirp_settings"]["clip"]
+        else:
+            print(f"Invalid type, using default parameter for [\"chirp_settings\"][\"clip\"])")
+            self.clip = self.default_settings["chirp_settings"]["clip"]
 
         #TODO : Add window type or remove
         if type(params["chirp_settings"]["window"]["beta"]) in (float, int):
